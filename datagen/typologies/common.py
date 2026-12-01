@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from .. import config
-from ..utils import inr
+from ..utils import fmt_duration, inr
 from ..world import World
 
 VAGUE_NOTES = ["payment", "trf", "transfer", "settlement", "", "amt", "pmt", "funds"]
@@ -69,3 +69,7 @@ def summary_cash(deposits: list[tuple[datetime, float]]) -> str:
     return (f"{len(amts)} cash deposits between {inr(min(amts))} and {inr(max(amts))} "
             f"(each below {inr(config.CASH_THRESHOLD)}) within {days} days, "
             f"total {inr(sum(amts))}.")
+
+def summary_round_trip(sent: float, returned: float, elapsed: timedelta) -> str:
+    return (f"Account received back {inr(returned)} within {fmt_duration(elapsed)} of sending "
+            f"{inr(sent)} out; funds may have round-tripped.")

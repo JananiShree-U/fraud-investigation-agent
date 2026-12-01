@@ -12,7 +12,8 @@ from datetime import timedelta
 from .. import config, names
 from ..utils import channel_for, inr
 from ..world import World
-from .common import business_note, light_history, new_suspect, summary_cash, vague
+from .common import (business_note, light_history, new_suspect, summary_cash,
+                     summary_round_trip, vague)
 
 
 # ----------------------------------------------------------- 1. structuring
@@ -108,7 +109,86 @@ def structuring(w: World, difficulty: str) -> None:
                    f"{'an intermediate and then ' if inter else ''}one beneficiary who withdrew cash."),
     )
 
+# ----------------------------------------------------- 2. circular layering
+def circular_layering(w: World, difficulty: str) -> None:
+    """Money leaves an account and comes back to it through a ring of other accounts."""
+    r = w.rng
+
+    # --- 0. Ring size, how many times the money goes round, delay and "fee" per hop
+    k, loops, delay_min, fee = {
+        "easy":   (r.randint(3, 4), 1,               (20, 90),    (0.0, 0.005)),
+        "medium": (r.randint(4, 5), r.randint(1, 2), (180, 1080), (0.01, 0.02)),
+        "hard":   (r.randint(5, 7), 2,               (480, 2400), (0.01, 0.03)),
+    }[difficulty]
+    hops = loops * (k + 1)
+    t0 = w.dt(w.scenario_start(needs_days=hops * delay_min[1] // 1440 + 3).date(), 9, 18)
+
+    # --- 1. The ring: recently opened accounts (in hard cases some look like businesses)
+    ring = [new_suspect(w, t0, 20, 120,
+                        business=r.choice(["trading", "consulting"])
+                        if difficulty == "hard" and r.random() < 0.5 else None)
+            for _ in range(k)]
+    origin = ring[0]
+    twin = new_suspect(w, t0, 20, 120) if difficulty == "hard" else None  # a parallel path
+    note = (lambda: business_note(w)) if difficulty == "hard" else (lambda: vague(w))
+
+    # --- 2. Money enters from an outside company
+    if difficulty == "easy":
+        seed = r.choice([5, 8, 10, 12, 15, 20, 25]) * 100_000      # suspiciously round
+    else:
+        seed = r.randrange(300_000, 2_500_000, 5000) + r.randint(0, 999)
+    key = [w.txn(t0, f"EXT:{r.choice(names.SHELL_COMPANIES)}", origin, seed, "RTGS", note())]
+
+    # --- 3. Round and round: origin -> ring[1] -> ... -> ring[k-1] -> origin
+    path = ring + [origin]
+    ts, amount = t0, float(seed)
+    first_send = first_return = None
+    for _ in range(loops):
+        for i in range(k):
+            src, dst = path[i], path[i + 1]
+            ts += timedelta(minutes=r.randint(*delay_min))
+            amount *= 1 - r.uniform(*fee)                # a small "fee" kept at each hop
+            if twin and i == 1:
+                # Split this hop: part goes direct, the rest detours via the twin, then merges.
+                part = round(amount * r.uniform(0.4, 0.6))
+                rest = round(amount) - part
+                key.append(w.pay(ts, src, dst, part, channel_for(part, r), note()))
+                t_twin = ts + timedelta(minutes=r.randint(5, 60))
+                key.append(w.pay(t_twin, src, twin, rest, channel_for(rest, r), note()))
+                ts = t_twin + timedelta(minutes=r.randint(60, 300))
+                key.append(w.pay(ts, twin, dst, rest, channel_for(rest, r), note()))
+                continue
+            tid = w.pay(ts, src, dst, round(amount), channel_for(amount, r), note())
+            key.append(tid)
+            if src == origin and first_send is None:
+                first_send = (ts, round(amount))
+            if dst == origin and first_return is None:
+                first_return = (tid, ts, round(amount))
+
+    # --- 4. Finally the origin sends the "cleaned" money out of the bank
+    exit_amt = amount * r.uniform(0.8, 0.95)
+    key.append(w.pay(ts + timedelta(hours=r.randint(2, 30), minutes=r.randint(0, 59)), origin,
+                     r.choice(names.EXIT_POINTS), round(exit_amt), channel_for(exit_amt, r), note()))
+
+    # --- 5. Raise the alert and record the answer
+    roles = {a: "layer" for a in ring}
+    roles[origin] = "origin"
+    if twin:
+        roles[twin] = "layer"
+    tid, ret_ts, ret_amt = first_return
+    w.finish_scenario(
+        label="fraud", typology="circular_layering", difficulty=difficulty, focal=origin,
+        trigger_txn=tid, trigger_ts=ret_ts, rule="ROUND_TRIP_FUNDS",
+        summary=summary_round_trip(first_send[1], ret_amt, ret_ts - first_send[0]),
+        involved=list(roles), roles=roles, key_txns=key,
+        expected_tools=["detect_cycles", "trace_fund_flow", "get_account_profile"],
+        narrative=(f"{inr(seed)} from an outside company went round a ring of {len(roles)} recently "
+                   f"opened accounts {loops} time(s), losing a little to 'fees' at each hop, "
+                   "then left the bank."),
+    )  
+
 
 FRAUD_INJECTORS = {
     "structuring": structuring,
+    "circular_layering": circular_layering,
 }
