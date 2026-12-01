@@ -6,7 +6,7 @@ from datetime import date, datetime, time, timedelta
 
 from . import config, names
 from .config import IST
-from .models import Account, AccountEvent, Customer, Transaction
+from .models import Account, AccountEvent, Alert, Customer, ScenarioTruth, Transaction
 
 DIGITS = "0123456789"
 HEX = "0123456789ABCDEF"
@@ -42,6 +42,11 @@ class World:
         self.businesses: list[str] = []
         self.background_individuals: list[str] = []
         self.profile: dict[str, dict] = {}
+
+        # Step 4: scenarios
+        self.alerts: list[Alert] = []
+        self.truths: list[ScenarioTruth] = []
+        self.core_reserved: set[str] = set()  # accounts already used as the core of a scenario
 
     # ---------------------------------------------------------- IDs & attributes
     def new_id(self, prefix: str, n: int, alphabet: str = DIGITS) -> str:
@@ -213,3 +218,72 @@ class World:
         login_ts = max(ts - timedelta(minutes=self.rng.randint(1, 15)),
                        datetime.combine(ts.date(), time(0), IST))
         self.event(login_ts, account_id, "LOGIN", device, ip, city)
+
+    # ================================================================ Step 4
+    # ------------------------------------------------------------ scenario time
+    def scenario_start(self, needs_days: int = 0) -> datetime:
+        """Midnight of a random day in the scenario window, leaving needs_days before WORLD_END."""
+        latest = min(config.SCENARIO_START_MAX, config.WORLD_END - timedelta(days=needs_days))
+        span = max(0, (latest - config.SCENARIO_START_MIN).days)
+        d = (config.SCENARIO_START_MIN + timedelta(days=self.rng.randint(0, span))).date()
+        return datetime.combine(d, time(0), IST)
+
+    def opened_before(self, ref: datetime, lo_days: int, hi_days: int) -> date:
+        return (ref - timedelta(days=self.rng.randint(lo_days, hi_days))).date()
+
+    # ------------------------------------------------------------------ pickers
+    def peripheral(self, k: int, city: str | None = None) -> list[str]:
+        """k background people to act as victims, payers or payees (not reserved)."""
+        pool = [a for a in self.background_individuals if a not in self.core_reserved]
+        if city:
+            local = [a for a in pool if self.accounts[a].branch_city == city]
+            if len(local) >= k:
+                pool = local
+        return self.rng.sample(pool, k)
+
+    def pick_background(self, pred=None) -> str:
+        """Reserve one background person as the core of a scenario."""
+        pool = [a for a in self.background_individuals
+                if a not in self.core_reserved and (pred is None or pred(a))]
+        if not pool:
+            raise RuntimeError("Background population too small for the requested scenarios")
+        acct = self.rng.choice(pool)
+        self.core_reserved.add(acct)
+        return acct
+
+    # ------------------------------------------------------- finishing a case
+    def finish_scenario(self, *, label: str, difficulty: str, focal: str, trigger_txn: str,
+                        trigger_ts: datetime, rule: str, summary: str, involved: list[str],
+                        roles: dict[str, str], key_txns: list[str], expected_tools: list[str],
+                        narrative: str, typology: str | None = None,
+                        benign_pattern: str | None = None, lookalike_of: str | None = None,
+                        victims: list[str] | None = None) -> None:
+        """Raise the alert the agent will see, and record the answer only the evaluator sees."""
+        r = self.rng
+        # The risk model has some signal, but fraud and benign scores overlap a lot.
+        score = r.uniform(0.62, 0.97) if label == "fraud" else r.uniform(0.55, 0.93)
+        if r.random() < config.GENERIC_RULE_PROB[difficulty]:
+            rule = "ML_RISK_SCORE_HIGH"
+            summary = ("Transaction-monitoring model flagged unusual recent activity on this "
+                       f"account (model score {score:.2f}).")
+        alert = Alert(
+            alert_id=self.new_id("AL-", 6),
+            created_at=trigger_ts + timedelta(minutes=r.randint(5, 90)),
+            account_id=focal,
+            trigger_txn_id=trigger_txn,
+            rule=rule,
+            risk_score=round(score, 3),
+            summary=summary,
+        )
+        self.alerts.append(alert)
+        self.truths.append(ScenarioTruth(
+            scenario_id=f"SCN-{len(self.truths) + 1:03d}",
+            alert_id=alert.alert_id,
+            split="",  # assigned in Step 6
+            label=label, typology=typology, benign_pattern=benign_pattern,
+            lookalike_of=lookalike_of, difficulty=difficulty, focal_account=focal,
+            involved_accounts=list(dict.fromkeys(involved)), roles=roles,
+            victim_accounts=list(victims or []), key_txn_ids=key_txns,
+            expected_tools=expected_tools, rule_fired=rule, narrative=narrative,
+        ))
+        self.core_reserved.update(involved)
