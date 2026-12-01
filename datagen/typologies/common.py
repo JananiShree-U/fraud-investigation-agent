@@ -70,6 +70,13 @@ def summary_cash(deposits: list[tuple[datetime, float]]) -> str:
             f"(each below {inr(config.CASH_THRESHOLD)}) within {days} days, "
             f"total {inr(sum(amts))}.")
 
+
 def summary_round_trip(sent: float, returned: float, elapsed: timedelta) -> str:
     return (f"Account received back {inr(returned)} within {fmt_duration(elapsed)} of sending "
             f"{inr(sent)} out; funds may have round-tripped.")
+
+
+def summary_fan(n_in: int, n_senders: int, total_in: float, hours: float, total_out: float) -> str:
+    return (f"{n_in} incoming credits from {n_senders} different accounts totalling "
+            f"{inr(total_in)} within {hours:.0f} hours, followed by outgoing transfers of "
+            f"{inr(total_out)}.")

@@ -12,7 +12,7 @@ from datetime import timedelta
 from .. import config, names
 from ..utils import channel_for, inr
 from ..world import World
-from .common import (business_note, light_history, new_suspect, summary_cash,
+from .common import (business_note, light_history, new_suspect, summary_cash, summary_fan,
                      summary_round_trip, vague)
 
 
@@ -76,6 +76,7 @@ def structuring(w: World, difficulty: str) -> None:
     # --- 4. Move almost everything out in bulk
     out_ts = t0 + timedelta(days=days)
     target = inter or ben
+    sent_to_target = 0.0
     for a in dep:
         out_ts += timedelta(hours=r.randint(4, 36), minutes=r.randint(0, 59))
         total = totals[a] * r.uniform(0.90, 0.98)
@@ -83,17 +84,20 @@ def structuring(w: World, difficulty: str) -> None:
         for c in chunks:
             note = business_note(w) if difficulty == "hard" else vague(w)
             key.append(w.pay(out_ts, a, target, round(c), channel_for(c, r), note))
+            sent_to_target += c
             out_ts += timedelta(hours=r.randint(1, 8), minutes=r.randint(0, 59))
     if inter:
-        moved = sum(totals.values()) * 0.93
+        moved = sent_to_target * r.uniform(0.93, 0.97)
         key.append(w.pay(out_ts + timedelta(hours=r.randint(2, 20), minutes=r.randint(0, 59)),
                          inter, ben, round(moved),
                          channel_for(moved, r), business_note(w)))
 
-    # --- 5. The beneficiary withdraws cash
-    for _ in range(r.randint(1, 3)):
+    # --- 5. The beneficiary withdraws most of it as cash (never more than it received)
+    n_wd = r.randint(1, 3)
+    wd_amt = round(sum(totals.values()) * r.uniform(0.6, 0.8) / n_wd, -3)
+    for _ in range(n_wd):
         w.txn(out_ts + timedelta(days=r.randint(1, 3), hours=r.randint(0, 6)), ben, "CASH",
-              r.randrange(100_000, 400_000, 1000), "CASH_WITHDRAWAL", "Cash withdrawal at branch",
+              wd_amt, "CASH_WITHDRAWAL", "Cash withdrawal at branch",
               city=w.accounts[ben].branch_city)
 
     # --- 6. Raise the alert and record the answer
@@ -108,6 +112,7 @@ def structuring(w: World, difficulty: str) -> None:
                    f"{inr(T)} across {len(branches)} cities, then moved almost everything to "
                    f"{'an intermediate and then ' if inter else ''}one beneficiary who withdrew cash."),
     )
+
 
 # ----------------------------------------------------- 2. circular layering
 def circular_layering(w: World, difficulty: str) -> None:
@@ -185,10 +190,119 @@ def circular_layering(w: World, difficulty: str) -> None:
         narrative=(f"{inr(seed)} from an outside company went round a ring of {len(roles)} recently "
                    f"opened accounts {loops} time(s), losing a little to 'fees' at each hop, "
                    "then left the bank."),
-    )  
+    )
+
+
+# ------------------------------------------------------ 3. mule fan-in/out
+# Notes that victims of common Indian online scams write when paying.
+SCAM_THEMES = [
+    ["task deposit", "task 3 recharge", "prepaid task", "VIP task level 2"],        # part-time job scam
+    ["investment plan", "trading deposit", "profit withdrawal fee", "IPO allotment"],  # investment scam
+    ["loan processing fee", "loan insurance", "loan approval charges"],             # fake loan app
+    ["customs clearance", "parcel release fee", "courier charges"],                 # parcel scam
+]
+
+
+def mule_fan_in_out(w: World, difficulty: str) -> None:
+    """Scam victims pay a mule 'hub', which quickly spreads the money to more mules and cash."""
+    r = w.rng
+
+    # --- 0. How many victims, over how many hours, how many downstream mules
+    n_victims, spread_h, n_down = {
+        "easy":   (r.randint(8, 12),  24, r.randint(3, 4)),
+        "medium": (r.randint(12, 16), 36, r.randint(3, 5)),
+        "hard":   (r.randint(16, 22), 72, r.randint(5, 7)),
+    }[difficulty]
+    t0 = w.dt(w.scenario_start(needs_days=spread_h // 24 + 4).date(), 8, 20)
+    theme = r.choice(SCAM_THEMES)
+
+    # --- 1. The mule network: newly opened student/unemployed accounts
+    hubs = [new_suspect(w, t0, 10, 60, occupation=r.choice(["student", "unemployed"]))
+            for _ in range(2 if difficulty == "hard" else 1)]
+    downstream = [new_suspect(w, t0, 10, 90) for _ in range(n_down)]
+    collector = new_suspect(w, t0, 30, 120) if difficulty != "easy" else None
+
+    # --- 2. Fan-in: real people (background customers) pay the hub(s)
+    candidates = [v for v in w.peripheral(n_victims * 2) if w.accounts[v].open_date < t0.date()]
+    victims = candidates[:n_victims]
+    key, inflows = [], defaultdict(list)          # hub -> [(time, amount)]
+    for i, v in enumerate(victims):
+        hub = hubs[i % len(hubs)]
+        ts = t0 + timedelta(minutes=r.randint(0, spread_h * 60))
+        amt = round(r.choice([4999, 9999, 15000, 25000, 49999, 75000, 95000]) * r.uniform(0.6, 1.0))
+        key.append(w.pay(ts, v, hub, amt, "UPI", r.choice(theme)))
+        inflows[hub].append((ts, amt))
+
+    # --- 3. Fan-out: each hub forwards most of it within hours, and withdraws some cash
+    received = defaultdict(float)                 # downstream mule -> amount received
+    out_total, first_out = {}, None
+    for hub in hubs:
+        total_in = sum(a for _, a in inflows[hub])
+        to_send = total_in * r.uniform(0.75, 0.85)
+        weights = [r.random() + 0.3 for _ in downstream]
+        sends = sorted(
+            (t0 + timedelta(hours=spread_h / 3, minutes=r.randint(0, int(spread_h * 48) + 360)),
+             mule, to_send * wt / sum(weights))
+            for mule, wt in zip(downstream, weights))
+        for ts, mule, amt in sends:
+            tid = w.pay(ts, hub, mule, round(amt), channel_for(amt, r), vague(w))
+            key.append(tid)
+            received[mule] += amt
+            if hub == hubs[0] and first_out is None:
+                first_out = (tid, ts)
+        out_total[hub] = to_send
+        cash_city, n_atm = r.choice(names.CITIES), r.randint(1, 3)
+        atm_amt = min(20_000, round((total_in - to_send) * 0.9 / n_atm, -3))  # cash from what's left
+        for _ in range(n_atm):
+            key.append(w.txn(sends[-1][0] + timedelta(minutes=r.randint(10, 240)), hub, "CASH",
+                             atm_amt, "ATM_WITHDRAWAL", "ATM cash", city=cash_city))
+
+    # --- 4. Downstream mules pass it on to a collector and/or withdraw cash in other cities
+    last_ts = t0 + timedelta(hours=spread_h)
+    collector_in = 0.0
+    for mule in downstream:
+        ts = t0 + timedelta(hours=spread_h + r.randint(4, 14), minutes=r.randint(0, 59))
+        # Never send out more than the mule received: collector share + cash stays below 100%.
+        to_collector = {"easy": 0.0, "medium": r.uniform(0.85, 0.92), "hard": r.uniform(0.55, 0.65)}
+        if collector:
+            amt = received[mule] * to_collector[difficulty]
+            key.append(w.pay(ts, mule, collector, round(amt), channel_for(amt, r), vague(w)))
+            collector_in += amt
+        if not collector or difficulty == "hard":
+            cash_left = received[mule] * (0.3 if collector else 0.9)
+            for _ in range(r.randint(1, 2)):
+                amt = min(20_000, round(cash_left / 2, -3))
+                ts += timedelta(minutes=r.randint(20, 300))
+                key.append(w.txn(ts, mule, "CASH", amt, "ATM_WITHDRAWAL", "ATM cash",
+                                 city=r.choice(names.CITIES)))
+        last_ts = max(last_ts, ts)
+    if collector:
+        key.append(w.pay(last_ts + timedelta(hours=r.randint(4, 20)), collector,
+                         r.choice(names.EXIT_POINTS), round(collector_in * r.uniform(0.85, 0.95)),
+                         "NEFT", vague(w)))
+
+    # --- 5. Raise the alert and record the answer
+    roles = {h: "mule_hub" for h in hubs}
+    roles.update({m: "mule" for m in downstream})
+    if collector:
+        roles[collector] = "collector"
+    focal = hubs[0]
+    ins = inflows[focal]
+    hours = (max(t for t, _ in ins) - min(t for t, _ in ins)).total_seconds() / 3600 + 1
+    w.finish_scenario(
+        label="fraud", typology="mule_fan_in_out", difficulty=difficulty, focal=focal,
+        trigger_txn=first_out[0], trigger_ts=first_out[1], rule="FAN_IN_FAN_OUT_SPIKE",
+        summary=summary_fan(len(ins), len(ins), sum(a for _, a in ins), hours, out_total[focal]),
+        involved=list(roles), roles=roles, key_txns=key, victims=victims,
+        expected_tools=["get_transactions", "trace_fund_flow", "get_account_profile"],
+        narrative=(f"{len(victims)} people paid '{theme[0]}'-style scam fees to {len(hubs)} newly opened "
+                   f"student/unemployed account(s), which spread the money to {n_down} more mule "
+                   f"accounts{' and a collector' if collector else ''} and ATM withdrawals within hours."),
+    )
 
 
 FRAUD_INJECTORS = {
     "structuring": structuring,
     "circular_layering": circular_layering,
+    "mule_fan_in_out": mule_fan_in_out,
 }
